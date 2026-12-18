@@ -52,7 +52,7 @@ FRESHNESS_SECONDS = 120  # seconds
 WEBCAM_PORT = 0
 WARMUP_SECONDS = 10  # let auto exposure / white balance settle
 AVERAGE_FRAMES = 8  # averaged after warmup: less sensor noise in dim light
-JPEG_QUALITY = 92  # 100 doubles the file size with no visible gain
+JPEG_QUALITY = 95  # 100 doubles the file size with no visible gain
 SEND_ATTEMPTS = 3  # the morning window leaves ~2 minutes after the capture
 SEND_RETRY_SECONDS = 15
 TMP_FOLDER = "/tmp"
@@ -120,6 +120,11 @@ class Webcam:
             for prop, val in [
                 (cv2.CAP_PROP_AUTO_EXPOSURE, 0.75),  # V4L2: auto exposure
                 (cv2.CAP_PROP_AUTO_WB, 1),
+                # -1 gives maximum gain on the USB dome cameras (measured on
+                # miljostasjon-7: gain 100 vs 0, 2.5x brighter at 1.8x the
+                # noise). V4L2 controls persist on the device, so set it
+                # every time.
+                (cv2.CAP_PROP_GAIN, -1),
             ]:
                 try:
                     self.cap.set(prop, val)
