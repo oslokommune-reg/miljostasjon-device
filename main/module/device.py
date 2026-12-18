@@ -50,7 +50,11 @@ FRESHNESS_SECONDS = 120  # seconds
 
 # Webcam settings (fixed)
 WEBCAM_PORT = 0
-WARMUP_SECONDS = 10
+WARMUP_SECONDS = 10  # let auto exposure / white balance settle
+AVERAGE_FRAMES = 8  # averaged after warmup: less sensor noise in dim light
+JPEG_QUALITY = 92  # 100 doubles the file size with no visible gain
+SEND_ATTEMPTS = 3  # the morning window leaves ~2 minutes after the capture
+SEND_RETRY_SECONDS = 15
 TMP_FOLDER = "/tmp"
 
 # PID hints (informational)
@@ -91,24 +95,31 @@ class Webcam:
             time.sleep(1)
 
         self.cap = cv2.VideoCapture(self.port)
+        # MJPG must be requested before the size: many USB webcams deliver
+        # 1920x1080 only compressed and otherwise fall back to a small size.
+        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
-        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"JPEG"))
 
         if not self.cap.isOpened():
             webcam_logger.error("Failed to open webcam.")
             return False
+
+        fourcc = int(self.cap.get(cv2.CAP_PROP_FOURCC))
+        fourcc_str = "".join(chr((fourcc >> 8 * i) & 0xFF) for i in range(4))
+        webcam_logger.info(
+            f"Webcam opened: {int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
+            f"{int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} {fourcc_str!r}."
+        )
         return True
 
     def trigger(self):
         if not self._init_camera():
             return
         try:
-            # Best-effort tuning
             for prop, val in [
-                (cv2.CAP_PROP_AUTO_EXPOSURE, 0.75),
+                (cv2.CAP_PROP_AUTO_EXPOSURE, 0.75),  # V4L2: auto exposure
                 (cv2.CAP_PROP_AUTO_WB, 1),
-                (cv2.CAP_PROP_GAIN, -1),
             ]:
                 try:
                     self.cap.set(prop, val)
@@ -116,38 +127,66 @@ class Webcam:
                     pass
 
             start = time.monotonic()
-            last_frame = None
             while time.monotonic() - start < WARMUP_SECONDS:
-                ok, frame = self.cap.read()
-                if ok:
-                    last_frame = frame
+                self.cap.read()
 
-            ok, frame = self.cap.read()
-            frame = frame if ok else last_frame
-            if frame is None:
+            image = self._capture_averaged()
+            if image is None:
                 webcam_logger.error("Failed to capture frame after warmup.")
                 return
-
-            path = self._save_image(frame)
-            self._send_image(path)
         except Exception as e:
             webcam_logger.exception(f"Webcam error: {e}")
+            return
         finally:
             if self.cap is not None:
                 self.cap.release()
                 cv2.destroyAllWindows()
                 webcam_logger.info("Webcam resources released.")
 
+        h, w = image.shape[:2]
+        brightness = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).mean()
+        webcam_logger.info(f"Captured {w}x{h}, mean brightness {brightness:.0f}/255.")
+        path = self._save_image(image)
+        self._send_with_retry(path)
+
+    def _capture_averaged(self):
+        """Mean of AVERAGE_FRAMES frames: the scene is static, so averaging
+        removes sensor noise without blurring. None if no frame is read."""
+        acc = None
+        n = 0
+        for _ in range(AVERAGE_FRAMES):
+            ok, frame = self.cap.read()
+            if not ok or frame is None:
+                continue
+            if acc is not None and frame.shape != acc.shape:
+                continue
+            if acc is None:
+                acc = frame.astype("float32")
+            else:
+                acc += frame
+            n += 1
+        if acc is None:
+            return None
+        return (acc / n).round().clip(0, 255).astype("uint8")
+
     def _save_image(self, image) -> str:
         if not os.path.exists(self.tmp_folder):
             os.makedirs(self.tmp_folder, exist_ok=True)
         ts = time.strftime("%Y%m%d-%H%M%S")
         path = os.path.join(self.tmp_folder, f"webcam_capture_{ts}.jpg")
-        cv2.imwrite(path, image, [cv2.IMWRITE_JPEG_QUALITY, 100])
-        webcam_logger.info(f"Image saved to {path}.")
+        cv2.imwrite(path, image, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+        webcam_logger.info(f"Image saved to {path} ({os.path.getsize(path) // 1024} KB).")
         return path
 
-    def _send_image(self, image_path: str):
+    def _send_with_retry(self, image_path: str) -> None:
+        for attempt in range(1, SEND_ATTEMPTS + 1):
+            if self._send_image(image_path):
+                return
+            if attempt < SEND_ATTEMPTS:
+                time.sleep(SEND_RETRY_SECONDS)
+        webcam_logger.error(f"Image not sent after {SEND_ATTEMPTS} attempts.")
+
+    def _send_image(self, image_path: str) -> bool:
         try:
             with open(image_path, "rb") as img_file:
                 b64 = base64.b64encode(img_file.read()).decode("utf-8")
@@ -158,16 +197,22 @@ class Webcam:
                 payload_parent_keys={"deviceId": device_id},
                 data={"image": b64},
             )
-            if resp.status_code == 200:
-                webcam_logger.info("Image successfully sent to API.")
-                try:
-                    os.remove(image_path)
-                except OSError:
-                    pass
-            else:
-                webcam_logger.error(f"Failed to send image: status={resp.status_code}")
         except FileNotFoundError:
             webcam_logger.error(f"Image not found: {image_path}")
+            return False
+        except Exception as e:
+            webcam_logger.error(f"Failed to send image: {e}")
+            return False
+
+        if resp.status_code != 200:
+            webcam_logger.error(f"Failed to send image: status={resp.status_code}")
+            return False
+        webcam_logger.info("Image successfully sent to API.")
+        try:
+            os.remove(image_path)
+        except OSError:
+            pass
+        return True
 
 
 # --------------------
