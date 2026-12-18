@@ -7,5 +7,5 @@
   "shutdown_lead_minutes": 3,
   "start_tolerance_minutes": 10,
   "unsynced_max_uptime_minutes": 60,
-  "outside_window_grace_minutes": 60
+  "outside_window_grace_minutes": 10
 }
