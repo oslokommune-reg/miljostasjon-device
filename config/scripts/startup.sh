@@ -180,6 +180,43 @@ if [ "$UPDATED" = 1 ] || [ "$(cat "$BUILT_STAMP" 2>/dev/null)" != "$(git rev-par
         git rev-parse HEAD > "$BUILT_STAMP"
     fi
 fi
+
+# ------------------------------------------------------------
+# Image health check
+# A power cut while Docker writes an image can leave files in it empty
+# (0 bytes). The app then exits at once with code 0 and no log output and
+# restarts forever without sending data, while git shows nothing wrong
+# (seen on miljostasjon-39: empty main.py and numpy). Compare the app files
+# in the image with the repo and import the libraries the app needs; if
+# that fails, rebuild from scratch, base image included.
+# Only when the image was built from this commit: a stale image (build
+# failed or offline) differs from the repo without being damaged.
+# ------------------------------------------------------------
+APP_IMAGE="miljostasjon-device-prod"
+LIST_APP_FILES="find . -type f -not -path '*/__pycache__/*' | sort | xargs md5sum"
+
+image_is_healthy() {
+    local on_host in_image
+    on_host="$(cd main && sh -c "$LIST_APP_FILES")"
+    in_image="$(sudo docker run --rm --entrypoint sh "$APP_IMAGE" -c \
+        "cd /usr/src/app && $LIST_APP_FILES && python3 -c 'import numpy, cv2, serial, requests, schedule, toml, tzlocal; assert numpy.__version__' >/dev/null 2>&1" \
+        2>/dev/null)" || return 1
+    [ "$in_image" = "$on_host" ]
+}
+
+if [ "$(cat "$BUILT_STAMP" 2>/dev/null)" = "$(git rev-parse HEAD)" ] \
+    && sudo docker image inspect "$APP_IMAGE" >/dev/null 2>&1 \
+    && ! image_is_healthy; then
+    echo "WARNING: app image is damaged (empty files or broken libraries); rebuilding from scratch."
+    rm -f "$BUILT_STAMP"
+    sudo -E docker compose down --remove-orphans || true
+    sudo docker image rm -f "$APP_IMAGE" python:3.11 || true
+    sudo docker builder prune -f
+    if sudo -E docker compose build --pull --no-cache; then
+        git rev-parse HEAD > "$BUILT_STAMP"
+    fi
+fi
+
 sudo -E docker compose up -d --remove-orphans
 
 # ------------------------------------------------------------
