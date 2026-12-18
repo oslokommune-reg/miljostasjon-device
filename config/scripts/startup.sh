@@ -191,23 +191,41 @@ fi
 # that fails, rebuild from scratch, base image included.
 # Only when the image was built from this commit: a stale image (build
 # failed or offline) differs from the repo without being damaged.
+# At most one from-scratch rebuild per commit, so a check that keeps
+# failing for another reason cannot cost a full rebuild on every boot.
 # ------------------------------------------------------------
 APP_IMAGE="miljostasjon-device-prod"
-LIST_APP_FILES="find . -type f -not -path '*/__pycache__/*' | sort | xargs md5sum"
+SCRATCH_STAMP=".git/miljostasjon-scratch-rebuild-commit"
+# LC_ALL=C: host and container have different locales, and other locales
+# sort "module/__init__.py" and "module/aws/..." in a different order.
+LIST_APP_FILES="find . -type f -not -path '*/__pycache__/*' | LC_ALL=C sort | xargs md5sum"
 
-image_is_healthy() {
+image_problem() {
     local on_host in_image
     on_host="$(cd main && sh -c "$LIST_APP_FILES")"
     in_image="$(sudo docker run --rm --entrypoint sh "$APP_IMAGE" -c \
-        "cd /usr/src/app && $LIST_APP_FILES && python3 -c 'import numpy, cv2, serial, requests, schedule, toml, tzlocal; assert numpy.__version__' >/dev/null 2>&1" \
-        2>/dev/null)" || return 1
-    [ "$in_image" = "$on_host" ]
+        "cd /usr/src/app && $LIST_APP_FILES" 2>/dev/null)" \
+        || { echo "cannot list app files in the image"; return; }
+    if [ "$in_image" != "$on_host" ]; then
+        echo "app files differ from the repo:"
+        diff <(echo "$on_host") <(echo "$in_image") | grep '^[<>]' | head -5
+        return
+    fi
+    sudo docker run --rm --entrypoint python3 "$APP_IMAGE" -c \
+        'import numpy, cv2, serial, requests, schedule, toml, tzlocal; assert numpy.__version__' \
+        >/dev/null 2>&1 || echo "python libraries fail to import"
 }
 
+PROBLEM=""
 if [ "$(cat "$BUILT_STAMP" 2>/dev/null)" = "$(git rev-parse HEAD)" ] \
-    && sudo docker image inspect "$APP_IMAGE" >/dev/null 2>&1 \
-    && ! image_is_healthy; then
-    echo "WARNING: app image is damaged (empty files or broken libraries); rebuilding from scratch."
+    && sudo docker image inspect "$APP_IMAGE" >/dev/null 2>&1; then
+    PROBLEM="$(image_problem)"
+fi
+if [ -n "$PROBLEM" ] && [ "$(cat "$SCRATCH_STAMP" 2>/dev/null)" = "$(git rev-parse HEAD)" ]; then
+    echo "ERROR: app image check failed again after a from-scratch rebuild; not rebuilding again: $PROBLEM"
+elif [ -n "$PROBLEM" ]; then
+    echo "WARNING: app image is damaged ($PROBLEM); rebuilding from scratch."
+    git rev-parse HEAD > "$SCRATCH_STAMP"
     rm -f "$BUILT_STAMP"
     sudo -E docker compose down --remove-orphans || true
     sudo docker image rm -f "$APP_IMAGE" python:3.11 || true
